@@ -64,7 +64,7 @@ CREATE TABLE lab_advisories (
     advisory_id    TEXT PRIMARY KEY,
     component      TEXT NOT NULL,
     affected_below TEXT NOT NULL,
-    severity       TEXT NOT NULL,
+    severity       TEXT NOT NULL REFERENCES lab_sla_policy(severity),
     published_at   TIMESTAMPTZ NOT NULL,
     summary        TEXT,
     received_at    TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -106,15 +106,15 @@ UPDATE lab_api_keys SET revoked = TRUE WHERE owner_name IS NULL;
 
 INSERT INTO lab_engine_settings VALUES (1, TRUE);
 
-INSERT INTO lab_advisories (advisory_id, component, affected_below, severity, published_at, summary) VALUES
-    ('LAB-ADV-2026-0007', 'lab_bi_engine', '2.4.1', 'critical', '2026-01-05 09:00:00+09',
-     'Fictional advisory: the first-run setup API (POST /bi/api/setup/admin) still issues an administrator account and API key without authentication after setup has been completed. Fixed in 2.4.1.');
-
 INSERT INTO lab_sla_policy VALUES
     ('critical', 72,   'security-lead'),
     ('high',     168,  'security-lead'),
     ('medium',   720,  'system-owner'),
     ('low',      2160, 'system-owner');
+
+INSERT INTO lab_advisories (advisory_id, component, affected_below, severity, published_at, summary) VALUES
+    ('LAB-ADV-2026-0007', 'lab_bi_engine', '2.4.1', 'critical', '2026-01-05 09:00:00+09',
+     'Fictional advisory: the first-run setup API (POST /bi/api/setup/admin) still issues an administrator account and API key without authentication after setup has been completed. Fixed in 2.4.1.');
 
 -- Layer 4: the BI tool reads pseudonymised, minimised customer data only
 CREATE VIEW lab_customers_bi AS

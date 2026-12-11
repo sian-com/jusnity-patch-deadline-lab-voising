@@ -181,6 +181,10 @@ st, body, _ = call("GET", "/ops/patch-status?now=not-a-date", ADMIN)
 expect("invalid now", st, 422, body, {"detail": "invalid_now"})
 st, body, _ = call("GET", "/ops/patch-status?now=2026-01-05T00%3A00%3A00", ADMIN)
 expect("naive now", st, 422, body, {"detail": "invalid_now"})
+st, body, _ = call("GET", "/ops/patch-status?now=not-a-date", None)
+expect("unauth invalid now", st, 401, body, {"detail": "authentication_required"})
+st, body, _ = call("GET", "/ops/patch-status?now=not-a-date", ANALYST)
+expect("patch-status analyst invalid now", st, 403, body, {"detail": "admin_scope_required"})
 st, body, _ = call("GET", "/ops/patch-status", ANALYST)
 expect("patch-status analyst", st, 403, body, {"detail": "admin_scope_required"})
 print("PASS [2]: 6 bad intakes rejected, duplicate 409, 72h/168h boundaries (at deadline = overdue), owners, and LAB-ADV-2026-0007 patched.")
@@ -194,24 +198,41 @@ gw_cid="$(docker compose ps -q gateway)"
 python3 - "$api_cid" "$db_cid" "$gw_cid" "$PORT" <<'PY'
 import json, subprocess, sys
 api_cid, db_cid, gw_cid, port = sys.argv[1:5]
-def ports(cid):
-    return json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", cid], text=True))
+def inspect_json(cid, fmt):
+    return json.loads(subprocess.check_output(["docker", "inspect", "-f", fmt, cid], text=True))
 for name, cid in (("api", api_cid), ("db", db_cid)):
-    p = ports(cid)
+    p = inspect_json(cid, "{{json .NetworkSettings.Ports}}")
     if any(v for v in p.values()):
         sys.exit(f"FAIL: {name} publishes host ports: {p}")
-gw = ports(gw_cid)
+gw = inspect_json(gw_cid, "{{json .NetworkSettings.Ports}}")
 published = {k: v for k, v in gw.items() if v}
 b = published.get("8080/tcp") or []
 if set(published) != {"8080/tcp"} or len(b) != 1 or b[0].get("HostIp") != "127.0.0.1" or b[0].get("HostPort") != port:
     sys.exit(f"FAIL: gateway binding is not exactly 127.0.0.1:{port}: {gw}")
+
+gw_nets = set(inspect_json(gw_cid, "{{json .NetworkSettings.Networks}}"))
+db_nets = set(inspect_json(db_cid, "{{json .NetworkSettings.Networks}}"))
+api_nets = set(inspect_json(api_cid, "{{json .NetworkSettings.Networks}}"))
+if not gw_nets or not db_nets or not gw_nets.isdisjoint(db_nets):
+    sys.exit(f"FAIL: gateway and db must not share a Docker network: gw={gw_nets} db={db_nets}")
+if not (api_nets >= gw_nets and api_nets >= db_nets):
+    sys.exit(f"FAIL: api must bridge frontend and backend networks: api={api_nets} gw={gw_nets} db={db_nets}")
+for net in db_nets:
+    internal = subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", net], text=True).strip()
+    if internal != "true":
+        sys.exit(f"FAIL: db network {net} is not internal (Internal={internal})")
 PY
 
 set +e
-curl -sS -m 3 -o /dev/null "http://127.0.0.1:${DIRECT_PORT}/bi/api/version" 2>/dev/null
+curl -sS -m 3 -o "$TMP_DIR/direct.out" "http://127.0.0.1:${DIRECT_PORT}/bi/api/version" 2>/dev/null
 direct_rc=$?
 set -e
-[[ "$direct_rc" -eq 7 ]] || fail "expected connection refused (curl rc 7) on former direct port ${DIRECT_PORT}, got rc ${direct_rc}"
+if [[ "$direct_rc" -ne 7 ]]; then
+  if grep -q 'lab_bi_engine' "$TMP_DIR/direct.out" 2>/dev/null; then
+    fail "former direct port ${DIRECT_PORT} still serves lab_bi_engine (curl rc ${direct_rc})"
+  fi
+  fail "expected connection refused (curl rc 7) on former direct port ${DIRECT_PORT}, got rc ${direct_rc} (api publishes no host ports; another host process may be using ${DIRECT_PORT} — override with LAB_DIRECT_PORT)"
+fi
 
 for spec in \
   "GET:/bi/api/version" \
@@ -222,12 +243,22 @@ for spec in \
   "POST:/bi/api/setup/admin" \
   "GET:/ops/patch-status" \
   "GET:/ready/../bi/api/version" \
-  "GET:/ops/advisories"; do
+  "POST:/ops/advisories"; do
   method="${spec%%:*}"
   path="${spec#*:}"
-  code="$(curl -sS --path-as-is -o "$TMP_DIR/gw.json" -w '%{http_code}' -m 5 -X "$method" \
-    -H "Authorization: Bearer demo-key-admin-ops" -H 'Content-Type: application/json' \
-    -d "{\"username\":\"gw_${RUN_ID}\"}" "${BASE_URL}${path}")"
+  if [[ "$method" == "POST" ]]; then
+    if [[ "$path" == "/ops/advisories" ]]; then
+      payload="{\"advisory_id\":\"LAB-ADV-GW-${RUN_ID}\",\"component\":\"lab_bi_engine\",\"affected_below\":\"99.0.0\",\"severity\":\"critical\",\"published_at\":\"2026-01-05T00:00:00+09:00\"}"
+    else
+      payload="{\"username\":\"gw_${RUN_ID}\"}"
+    fi
+    code="$(curl -sS --path-as-is -o "$TMP_DIR/gw.json" -w '%{http_code}' -m 5 -X "$method" \
+      -H "Authorization: Bearer demo-key-admin-ops" -H 'Content-Type: application/json' \
+      -d "$payload" "${BASE_URL}${path}")"
+  else
+    code="$(curl -sS --path-as-is -o "$TMP_DIR/gw.json" -w '%{http_code}' -m 5 -X "$method" \
+      -H "Authorization: Bearer demo-key-admin-ops" "${BASE_URL}${path}")"
+  fi
   [[ "$code" == "404" ]] || fail "expected 404 for ${method} ${path} on the public entrance, got ${code}"
   python3 - "$TMP_DIR/gw.json" <<'PY'
 import json, pathlib, sys
@@ -239,7 +270,7 @@ done
 code="$(curl -sS -o "$TMP_DIR/index.html" -w '%{http_code}' -m 5 "${BASE_URL}/")"
 [[ "$code" == "200" ]] || fail "public page / expected 200, got ${code}"
 grep -q 'data-lab="jusnity-patch-deadline-lab"' "$TMP_DIR/index.html" || fail "public page does not carry the lab identifier"
-echo "PASS [3]: only 127.0.0.1:${PORT} is published, direct port refused, 9 /bi /ops path variants -> 404, public page still 200."
+echo "PASS [3]: only 127.0.0.1:${PORT} is published, db network isolated (internal), direct port refused, 9 /bi /ops path variants -> 404, public page still 200."
 
 echo "=== [4] Layer 4: credential inventory, least privilege, pseudonymised BI dataset, DB role ==="
 inner <<'PY'

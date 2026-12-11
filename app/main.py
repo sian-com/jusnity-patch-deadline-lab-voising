@@ -33,7 +33,10 @@ def err(status: int, detail: str) -> JSONResponse:
 
 
 def version_tuple(v: str) -> tuple[int, ...]:
-    return tuple(int(x) for x in v.split("."))
+    parts = [int(x) for x in v.split(".")]
+    while len(parts) < 4:
+        parts.append(0)
+    return tuple(parts)
 
 
 def authenticate(conn, authorization: str | None):
@@ -104,12 +107,13 @@ class SetupBody(BaseModel):
 
 @app.post("/bi/api/setup/admin")
 def bi_setup_admin(body: SetupBody):
-    if not USERNAME_RE.match(body.username):
-        return err(422, "invalid_username")
     with db() as conn:
         done = conn.execute("SELECT setup_completed FROM lab_engine_settings WHERE setting_id = 1").fetchone()
-        if not setup_request_allowed(bool(done and done["setup_completed"])):
+        setup_done = (done is None) or bool(done["setup_completed"])
+        if not setup_request_allowed(setup_done):
             return err(403, "setup_already_completed")
+        if not USERNAME_RE.match(body.username):
+            return err(422, "invalid_username")
         if conn.execute("SELECT 1 FROM lab_accounts WHERE username = %s", (body.username,)).fetchone():
             return err(409, "username_taken")
         key_value = issue_account(conn, body.username, "admin", None, "setup_api")
@@ -235,16 +239,16 @@ def ops_add_advisory(body: AdvisoryBody, authorization: str | None = Header(defa
 
 @app.get("/ops/patch-status")
 def ops_patch_status(now: str | None = Query(default=None), authorization: str | None = Header(default=None)):
-    if now is None:
-        at = datetime.now(timezone.utc)
-    else:
-        at = parse_aware(now)
-        if at is None:
-            return err(422, "invalid_now")
     with db() as conn:
         _, denied = require(conn, authorization, admin=True)
         if denied:
             return denied
+        if now is None:
+            at = datetime.now(timezone.utc)
+        else:
+            at = parse_aware(now)
+            if at is None:
+                return err(422, "invalid_now")
         advisories = conn.execute(
             """
             SELECT a.*, p.response_hours, p.owner_role
