@@ -1,6 +1,9 @@
 -- Fictional data only. Every name, address, phone number and e-mail below is made up.
 
-CREATE ROLE lab_bi_app LOGIN SUPERUSER PASSWORD 'lab_bi_app_demo_pass';
+-- Layer 4: the application role is not a superuser and gets only the grants listed at the end.
+CREATE ROLE lab_bi_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'lab_bi_app_demo_pass';
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON DATABASE lab_bi FROM PUBLIC;
 
 -- Member data copied into the BI tool for analysis
 CREATE TABLE lab_customers (
@@ -49,13 +52,20 @@ CREATE TABLE lab_engine_settings (
     setup_completed BOOLEAN NOT NULL
 );
 
+-- Layer 2: response deadline and decision owner per severity (teaching values, not taken from any announcement)
+CREATE TABLE lab_sla_policy (
+    severity       TEXT PRIMARY KEY,
+    response_hours INTEGER NOT NULL CHECK (response_hours > 0),
+    owner_role     TEXT NOT NULL CHECK (owner_role <> '')
+);
+
 -- Vulnerability advisories received for the components this lab runs
 CREATE TABLE lab_advisories (
     advisory_id    TEXT PRIMARY KEY,
     component      TEXT NOT NULL,
     affected_below TEXT NOT NULL,
-    severity       TEXT,
-    published_at   TIMESTAMPTZ,
+    severity       TEXT NOT NULL,
+    published_at   TIMESTAMPTZ NOT NULL,
     summary        TEXT,
     received_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -82,6 +92,8 @@ INSERT INTO lab_accounts (account_id, username, role, owner_name, created_by) VA
     (1, 'ops_admin',    'admin',   '運用担当 山本（架空）', 'initial_setup'),
     (2, 'analyst_01',   'analyst', '分析担当 小林（架空）', 'ops_admin'),
     (3, 'svc_sync_tmp', 'admin',   NULL,                    'setup_api');
+-- Layer 4: the ownerless account found in the credential inventory is disabled
+UPDATE lab_accounts SET disabled = TRUE WHERE owner_name IS NULL;
 SELECT setval('lab_accounts_account_id_seq', 3);
 
 INSERT INTO lab_api_keys (key_id, key_value, account_id, scope, owner_name, created_by) VALUES
@@ -89,9 +101,39 @@ INSERT INTO lab_api_keys (key_id, key_value, account_id, scope, owner_name, crea
     (2, 'demo-key-analyst',   2, 'analyst', '分析担当 小林（架空）', 'ops_admin'),
     (3, 'demo-key-tmp-sync',  3, 'admin',   NULL,                    'setup_api');
 SELECT setval('lab_api_keys_key_id_seq', 3);
+-- Layer 4: keys without an accountable owner are revoked
+UPDATE lab_api_keys SET revoked = TRUE WHERE owner_name IS NULL;
 
 INSERT INTO lab_engine_settings VALUES (1, TRUE);
 
 INSERT INTO lab_advisories (advisory_id, component, affected_below, severity, published_at, summary) VALUES
     ('LAB-ADV-2026-0007', 'lab_bi_engine', '2.4.1', 'critical', '2026-01-05 09:00:00+09',
      'Fictional advisory: the first-run setup API (POST /bi/api/setup/admin) still issues an administrator account and API key without authentication after setup has been completed. Fixed in 2.4.1.');
+
+INSERT INTO lab_sla_policy VALUES
+    ('critical', 72,   'security-lead'),
+    ('high',     168,  'security-lead'),
+    ('medium',   720,  'system-owner'),
+    ('low',      2160, 'system-owner');
+
+-- Layer 4: the BI tool reads pseudonymised, minimised customer data only
+CREATE VIEW lab_customers_bi AS
+SELECT 'C-' || substr(md5('lab-pseudonym-v1:' || c.customer_id::text), 1, 12) AS customer_ref,
+       ((extract(year FROM c.birth_date)::int / 10) * 10)::text || 's' AS birth_decade,
+       c.favorite_unit,
+       c.member_status,
+       count(o.order_id)::int AS order_count,
+       coalesce(sum(o.amount), 0)::int AS total_amount
+FROM lab_customers c LEFT JOIN lab_orders o ON o.customer_id = c.customer_id
+GROUP BY c.customer_id;
+
+GRANT CONNECT ON DATABASE lab_bi TO lab_bi_app;
+GRANT USAGE ON SCHEMA public TO lab_bi_app;
+GRANT SELECT ON lab_customers_bi TO lab_bi_app;
+GRANT SELECT (order_id, ordered_at, amount) ON lab_orders TO lab_bi_app;
+GRANT SELECT, INSERT ON lab_accounts TO lab_bi_app;
+GRANT SELECT, INSERT ON lab_api_keys TO lab_bi_app;
+GRANT USAGE ON SEQUENCE lab_accounts_account_id_seq, lab_api_keys_key_id_seq TO lab_bi_app;
+GRANT SELECT ON lab_engine_settings TO lab_bi_app;
+GRANT SELECT ON lab_sla_policy TO lab_bi_app;
+GRANT SELECT, INSERT ON lab_advisories TO lab_bi_app;

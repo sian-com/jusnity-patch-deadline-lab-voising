@@ -5,9 +5,13 @@ imports a vendor's BI tool: it does not own this code, it only upgrades it.
 """
 
 ENGINE_NAME = "lab_bi_engine"
-ENGINE_VERSION = "2.4.0"
+ENGINE_VERSION = "2.4.1"
 
 
 def setup_request_allowed(setup_completed: bool) -> bool:
-    """Return True when the first-run setup API may create an administrator."""
-    return True
+    """Return True when the first-run setup API may create an administrator.
+
+    2.4.1 (fix for the fictional advisory LAB-ADV-2026-0007): once setup has been
+    completed, the setup API never creates another administrator.
+    """
+    return not setup_completed

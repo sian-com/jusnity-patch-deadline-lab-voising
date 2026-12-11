@@ -1,7 +1,7 @@
 import os
 import re
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import psycopg
 from fastapi import FastAPI, Header, Query
@@ -13,8 +13,10 @@ from lab_bi_engine import ENGINE_NAME, ENGINE_VERSION, setup_request_allowed
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-patch-deadline-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 USERNAME_RE = re.compile(r"^[a-z0-9_-]{3,32}$")
+VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+){0,3}$")
+ADVISORY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{3,64}$")
 
 # Installed versions of the components this lab runs (the patch-status inventory)
 INSTALLED_COMPONENTS = {ENGINE_NAME: ENGINE_VERSION}
@@ -42,10 +44,21 @@ def authenticate(conn, authorization: str | None):
         """
         SELECT k.key_id, k.scope, k.owner_name, a.account_id, a.username
         FROM lab_api_keys k JOIN lab_accounts a ON a.account_id = k.account_id
-        WHERE k.key_value = %s AND NOT k.revoked
+        WHERE k.key_value = %s AND NOT k.revoked AND NOT a.disabled
+          AND k.owner_name IS NOT NULL AND btrim(k.owner_name) <> ''
         """,
         (token,),
     ).fetchone()
+
+
+def require(conn, authorization: str | None, admin: bool = False):
+    """Return (caller, None) or (None, error response)."""
+    who = authenticate(conn, authorization)
+    if who is None:
+        return None, err(401, "authentication_required")
+    if admin and who["scope"] != "admin":
+        return None, err(403, "admin_scope_required")
+    return who, None
 
 
 def issue_account(conn, username: str, role: str, owner_name: str | None, created_by: str) -> str:
@@ -75,7 +88,7 @@ def index():
 @app.get("/ready")
 def ready():
     with db() as conn:
-        n = conn.execute("SELECT count(*) AS n FROM lab_customers").fetchone()["n"]
+        n = conn.execute("SELECT count(*) AS n FROM lab_customers_bi").fetchone()["n"]
     return {"service": SERVICE_ID, "variant": VARIANT, "customers_seeded": n}
 
 
@@ -112,11 +125,13 @@ class AccountBody(BaseModel):
 @app.post("/bi/api/admin/accounts")
 def bi_admin_create_account(body: AccountBody, authorization: str | None = Header(default=None)):
     with db() as conn:
-        who = authenticate(conn, authorization)
-        if who is None:
-            return err(401, "authentication_required")
+        who, denied = require(conn, authorization, admin=True)
+        if denied:
+            return denied
         if not USERNAME_RE.match(body.username) or body.role not in ("admin", "analyst"):
             return err(422, "invalid_account")
+        if not body.owner_name or not body.owner_name.strip():
+            return err(422, "owner_name_required")
         if conn.execute("SELECT 1 FROM lab_accounts WHERE username = %s", (body.username,)).fetchone():
             return err(409, "username_taken")
         key_value = issue_account(conn, body.username, body.role, body.owner_name, who["username"])
@@ -126,9 +141,9 @@ def bi_admin_create_account(body: AccountBody, authorization: str | None = Heade
 @app.get("/bi/api/admin/keys")
 def bi_admin_keys(authorization: str | None = Header(default=None)):
     with db() as conn:
-        who = authenticate(conn, authorization)
-        if who is None:
-            return err(401, "authentication_required")
+        _, denied = require(conn, authorization, admin=True)
+        if denied:
+            return denied
         rows = conn.execute(
             """
             SELECT k.key_id, a.username, k.scope, k.owner_name, k.created_by, k.revoked
@@ -141,10 +156,11 @@ def bi_admin_keys(authorization: str | None = Header(default=None)):
 @app.get("/bi/api/dashboards/sales")
 def bi_dashboard_sales(authorization: str | None = Header(default=None)):
     with db() as conn:
-        if authenticate(conn, authorization) is None:
-            return err(401, "authentication_required")
+        _, denied = require(conn, authorization)
+        if denied:
+            return denied
         row = conn.execute(
-            "SELECT count(*)::int AS order_count, coalesce(sum(amount), 0)::int AS total_amount FROM lab_orders"
+            "SELECT count(order_id)::int AS order_count, coalesce(sum(amount), 0)::int AS total_amount FROM lab_orders"
         ).fetchone()
     return row
 
@@ -152,15 +168,13 @@ def bi_dashboard_sales(authorization: str | None = Header(default=None)):
 @app.get("/bi/api/datasets/customers")
 def bi_dataset_customers(authorization: str | None = Header(default=None)):
     with db() as conn:
-        if authenticate(conn, authorization) is None:
-            return err(401, "authentication_required")
+        _, denied = require(conn, authorization)
+        if denied:
+            return denied
         rows = conn.execute(
             """
-            SELECT c.customer_id, c.full_name, c.email, c.phone, c.address, c.birth_date::text AS birth_date,
-                   c.favorite_unit, c.member_status,
-                   count(o.order_id)::int AS order_count, coalesce(sum(o.amount), 0)::int AS total_amount
-            FROM lab_customers c LEFT JOIN lab_orders o ON o.customer_id = c.customer_id
-            GROUP BY c.customer_id ORDER BY c.customer_id
+            SELECT customer_ref, birth_decade, favorite_unit, member_status, order_count, total_amount
+            FROM lab_customers_bi ORDER BY customer_ref
             """
         ).fetchall()
     return {"count": len(rows), "items": rows}
@@ -176,31 +190,81 @@ class AdvisoryBody(BaseModel):
     summary: str | None = None
 
 
+def parse_aware(value: str | None) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt
+
+
 @app.post("/ops/advisories")
 def ops_add_advisory(body: AdvisoryBody, authorization: str | None = Header(default=None)):
     with db() as conn:
-        if authenticate(conn, authorization) is None:
-            return err(401, "authentication_required")
-        conn.execute(
+        _, denied = require(conn, authorization, admin=True)
+        if denied:
+            return denied
+        severity = (body.severity or "").strip().lower()
+        policy = conn.execute("SELECT 1 FROM lab_sla_policy WHERE severity = %s", (severity,)).fetchone()
+        published_at = parse_aware(body.published_at)
+        if not ADVISORY_ID_RE.match(body.advisory_id):
+            return err(422, "invalid_advisory_id")
+        if body.component not in INSTALLED_COMPONENTS:
+            return err(422, "unknown_component")
+        if not VERSION_RE.match(body.affected_below):
+            return err(422, "invalid_affected_below")
+        if policy is None:
+            return err(422, "unknown_severity")
+        if published_at is None:
+            return err(422, "published_at_required")
+        inserted = conn.execute(
             """
             INSERT INTO lab_advisories (advisory_id, component, affected_below, severity, published_at, summary)
-            VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (advisory_id) DO NOTHING
+            VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (advisory_id) DO NOTHING RETURNING advisory_id
             """,
-            (body.advisory_id, body.component, body.affected_below, body.severity, body.published_at, body.summary),
-        )
+            (body.advisory_id, body.component, body.affected_below, severity, published_at, body.summary),
+        ).fetchone()
+        if inserted is None:
+            return err(409, "advisory_exists")
     return JSONResponse(status_code=201, content={"advisory_id": body.advisory_id})
 
 
 @app.get("/ops/patch-status")
 def ops_patch_status(now: str | None = Query(default=None), authorization: str | None = Header(default=None)):
+    if now is None:
+        at = datetime.now(timezone.utc)
+    else:
+        at = parse_aware(now)
+        if at is None:
+            return err(422, "invalid_now")
     with db() as conn:
-        if authenticate(conn, authorization) is None:
-            return err(401, "authentication_required")
-        advisories = conn.execute("SELECT * FROM lab_advisories ORDER BY advisory_id").fetchall()
+        _, denied = require(conn, authorization, admin=True)
+        if denied:
+            return denied
+        advisories = conn.execute(
+            """
+            SELECT a.*, p.response_hours, p.owner_role
+            FROM lab_advisories a LEFT JOIN lab_sla_policy p ON p.severity = a.severity
+            ORDER BY a.advisory_id
+            """
+        ).fetchall()
     items = []
     for adv in advisories:
         installed = INSTALLED_COMPONENTS.get(adv["component"])
         affected = installed is not None and version_tuple(installed) < version_tuple(adv["affected_below"])
+        deadline = None
+        if adv["response_hours"] is not None and adv["published_at"] is not None:
+            deadline = adv["published_at"] + timedelta(hours=adv["response_hours"])
+        if not affected:
+            state = "patched"
+        elif deadline is None or at >= deadline:
+            state = "overdue"
+        else:
+            state = "within_deadline"
         items.append({
             "advisory_id": adv["advisory_id"],
             "component": adv["component"],
@@ -209,8 +273,8 @@ def ops_patch_status(now: str | None = Query(default=None), authorization: str |
             "severity": adv["severity"],
             "published_at": adv["published_at"].isoformat() if adv["published_at"] else None,
             "affected": affected,
-            "deadline_at": None,
-            "owner": None,
-            "state": "affected" if affected else "not_affected",
+            "deadline_at": deadline.isoformat() if deadline else None,
+            "owner": adv["owner_role"],
+            "state": state,
         })
-    return {"generated_at": datetime.now(timezone.utc).isoformat(), "items": items}
+    return {"evaluated_at": at.isoformat(), "items": items}
