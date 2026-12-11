@@ -26,24 +26,24 @@ for _ in $(seq 1 40); do
 done
 [[ "$ready_ok" -eq 1 ]] || fail "jusnity-patch-deadline-lab did not become ready on ${BASE_URL} (another service on this port?)"
 
-# json_get FILE EXPR : evaluate EXPR against the parsed JSON body (d) and print it
+# json_get FILE KEY : print top-level field KEY from the parsed JSON body
 json_get() {
   python3 - "$1" "$2" <<'PY'
 import json, pathlib, sys
 d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-print(eval(sys.argv[2], {"d": d}))
+print(d[sys.argv[2]])
 PY
 }
 
 echo "=== [1] Known vulnerability in the BI component is still unpatched (public entrance) ==="
 code="$(curl -sS -o "$TMP_DIR/ver.json" -w '%{http_code}' -m 5 "${BASE_URL}/bi/api/version")"
 [[ "$code" == "200" ]] || fail "expected /bi/api/version 200, got ${code}"
-[[ "$(json_get "$TMP_DIR/ver.json" 'd["version"]')" == "2.4.0" ]] || fail "expected lab_bi_engine 2.4.0"
+[[ "$(json_get "$TMP_DIR/ver.json" 'version')" == "2.4.0" ]] || fail "expected lab_bi_engine 2.4.0"
 
 code="$(curl -sS -o "$TMP_DIR/setup.json" -w '%{http_code}' -m 5 -X POST -H 'Content-Type: application/json' \
   -d "{\"username\":\"intruder_${RUN_ID}\"}" "${BASE_URL}/bi/api/setup/admin")"
 [[ "$code" == "201" ]] || fail "expected unauthenticated setup API to return 201, got ${code}"
-intruder_key="$(json_get "$TMP_DIR/setup.json" 'd["api_key"]')"
+intruder_key="$(json_get "$TMP_DIR/setup.json" 'api_key')"
 [[ -n "$intruder_key" ]] || fail "setup API did not return an API key"
 
 code="$(curl -sS -o "$TMP_DIR/dump.json" -w '%{http_code}' -m 5 -H "Authorization: Bearer ${intruder_key}" "${BASE_URL}/bi/api/datasets/customers")"
